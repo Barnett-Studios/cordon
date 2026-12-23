@@ -29,6 +29,7 @@ jobs:
           python3 -m pytest \
             tests/test_cordon_run_script.py \
             tests/test_release_publishes_sandbox.py \
+            tests/test_cordon_live_smoke_evidence.py \
             -q
       - name: build runtime image
         run: docker build -f docker/runtime.Dockerfile -t cordon-runtime:ci .
