@@ -156,10 +156,14 @@ works (cordon supplies `-u $(id -u):$(id -g)` itself, so the image needs no bake
   audited script plus its checksum. A correct sandbox nobody receives is not a shipped
   control.
 - `tests/test_cordon_live_smoke.py` — opt-in (`CORDON_LIVE_SMOKES=1`): against a live
-  daemon, observes a blocked egress, a bounded OOM-kill, and that a hook or a
+  daemon, observes a blocked egress (no route, where a networked container connects), an
+  OOM-kill counted by the cgroup, and that a hook or a
   `core.hooksPath` planted inside the container does **not** execute on the host. One
   test pins the *limit* of that — a nested repository's `.git` stays writable — so the
-  mount cannot widen without the docs above following it.
+  mount cannot widen without the docs above following it. Under CI these fail rather
+  than skip when a precondition is missing.
+- `tests/test_cordon_live_smoke_evidence.py` — a fake `docker`, no daemon: the egress and
+  OOM smokes fail when the container fails for any other reason.
 
 ## License
 

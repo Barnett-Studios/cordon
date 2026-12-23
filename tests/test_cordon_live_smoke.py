@@ -3,15 +3,17 @@
 Needs a running Docker daemon plus the cordon runtime image
 (docker/runtime.Dockerfile — built locally as `cordon-runtime:smoke`, or a custom
 tag via CORDON_IMAGE). Skipped unless CORDON_LIVE_SMOKES=1; never part of the
-default gate.
+default gate. Under CI (CI=true) nothing here skips: a missing precondition fails.
 
 Proves two boundary claims by observing container behavior, not by
 re-reading the script's flags (test_cordon_run_script.py covers that statically):
 
-  (a) --network none blocks an egress attempt deterministically — a plain non-zero
-      exit, fast, not a hang.
-  (b) a command that breaches the memory ceiling is killed by Docker's cgroup limit
-      — a bounded non-zero/timeout exit, not an unbounded hang.
+  (a) --network none blocks an egress attempt: the connect itself fails with
+      ENETUNREACH inside a running container, fast, and the same attempt succeeds
+      from a container that has a network.
+  (b) a command that breaches the memory ceiling is OOM-killed: exit 137 and a kill
+      counted by the container's own cgroup, while the same allocator within the
+      ceiling succeeds.
 """
 import os
 import pathlib
@@ -26,10 +28,40 @@ SCRIPT = MODULE_ROOT / "bin" / "cordon-run.sh"
 DOCKERFILE = MODULE_ROOT / "docker" / "runtime.Dockerfile"
 IMAGE = os.environ.get("CORDON_IMAGE", "cordon-runtime:smoke")
 
+REQUIRED = os.environ.get("CI") == "true"
+
 pytestmark = pytest.mark.skipif(
-    os.environ.get("CORDON_LIVE_SMOKES") != "1",
+    not REQUIRED and os.environ.get("CORDON_LIVE_SMOKES") != "1",
     reason="opt-in live-Docker smoke — set CORDON_LIVE_SMOKES=1 to run",
 )
+
+# Prints how far it got, so a failure to connect is told apart from a failure to run.
+EGRESS_PROBE = """
+import errno, socket, sys
+print("ATTEMPTING", flush=True)
+try:
+    socket.create_connection(("1.1.1.1", 80), timeout=3).close()
+except OSError as exc:
+    print("CONNECT_FAILED", errno.errorcode.get(exc.errno, exc), flush=True)
+    sys.exit(3)
+print("CONNECTED", flush=True)
+"""
+
+
+def _allocate(size):
+    """Shell command that commits `size` bytes, then reports the cgroup's OOM-kill count.
+    The shell outlives the allocator, so the count is readable after a kill."""
+    return (
+        f'python3 -c "b = bytearray({size}); print(len(b))"; rc=$?; '
+        "cat /sys/fs/cgroup/memory.events /sys/fs/cgroup/memory/memory.oom_control "
+        "2>/dev/null | grep '^oom_kill '; exit $rc"
+    )
+
+
+def _unavailable(reason):
+    if REQUIRED:
+        pytest.fail(reason)
+    pytest.skip(reason)
 
 
 def _docker_available():
@@ -58,9 +90,9 @@ def _ensure_image():
 @pytest.fixture(scope="module", autouse=True)
 def _require_docker_and_image():
     if not _docker_available():
-        pytest.skip("Docker daemon not available")
+        _unavailable("Docker daemon not available")
     if not _ensure_image():
-        pytest.skip(f"cordon runtime image {IMAGE!r} unavailable and could not be built")
+        _unavailable(f"cordon runtime image {IMAGE!r} unavailable and could not be built")
 
 
 def _sandboxed_worktree(tmp_path):
@@ -76,42 +108,47 @@ def _sandboxed_worktree(tmp_path):
 
 def test_network_egress_is_blocked_deterministically_and_fast(tmp_path):
     worktree = _sandboxed_worktree(tmp_path)
-    accept_cmd = (
-        "python3 -c \"import urllib.request; "
-        "urllib.request.urlopen('http://1.1.1.1', timeout=3)\""
+    control = subprocess.run(
+        ["docker", "run", "--rm", "--network", "bridge", IMAGE, "python3", "-c", EGRESS_PROBE],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert (control.returncode, control.stdout) == (0, "ATTEMPTING\nCONNECTED\n"), (
+        "the target must be reachable outside the sandbox, or a failure inside it shows "
+        f"nothing: rc={control.returncode} stdout={control.stdout!r} stderr={control.stderr!r}"
     )
     t0 = time.monotonic()
     result = subprocess.run(
-        ["bash", str(SCRIPT), str(worktree), IMAGE, "sh", "-c", accept_cmd],
+        ["bash", str(SCRIPT), str(worktree), IMAGE, "python3", "-c", EGRESS_PROBE],
         capture_output=True,
         text=True,
         timeout=30,
     )
     elapsed = time.monotonic() - t0
-    assert result.returncode != 0, (
-        "egress must be blocked under --network none, not silently allowed: "
-        f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert (result.returncode, result.stdout) == (3, "ATTEMPTING\nCONNECT_FAILED ENETUNREACH\n"), (
+        "the connect must run and find no route under --network none: "
+        f"rc={result.returncode} stdout={result.stdout!r} stderr={result.stderr!r}"
     )
     assert elapsed < 20, f"a blocked egress attempt should fail fast, took {elapsed:.1f}s (a hang, not a bounded failure)"
 
 
 def test_memory_ceiling_breach_is_a_bounded_kill_not_a_hang(tmp_path):
     worktree = _sandboxed_worktree(tmp_path)
-    # Allocate well past the sandbox's --memory 2g ceiling; bytearray() forces the
-    # pages to be committed (not merely reserved), so the cgroup limit is actually
-    # exercised rather than optimistically overcommitted.
-    accept_cmd = "python3 -c \"b = bytearray(3 * 1024**3); print(len(b))\""
-    t0 = time.monotonic()
-    result = subprocess.run(
-        ["bash", str(SCRIPT), str(worktree), IMAGE, "sh", "-c", accept_cmd],
-        capture_output=True,
-        text=True,
-        timeout=60,
+    control = _run_cordon(worktree, _allocate("64 * 1024**2"))
+    assert (control.returncode, control.stdout.split()) == (0, ["67108864", "oom_kill", "0"]), (
+        "the allocator must succeed within the ceiling and the kill count must be readable: "
+        f"rc={control.returncode} stdout={control.stdout!r} stderr={control.stderr!r}"
     )
+    # Well past the sandbox's --memory 2g ceiling; bytearray() writes every page, so the
+    # cgroup limit is exercised rather than optimistically overcommitted.
+    t0 = time.monotonic()
+    result = _run_cordon(worktree, _allocate("3 * 1024**3"))
     elapsed = time.monotonic() - t0
-    assert result.returncode != 0, (
-        "a 3GiB allocation must be killed under the 2g cgroup ceiling, not succeed: "
-        f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    seen = result.stdout.split()
+    assert result.returncode == 137 and seen[:1] == ["oom_kill"] and int(seen[1]) > 0, (
+        "a 3GiB allocation must be OOM-killed under the 2g cgroup ceiling: "
+        f"rc={result.returncode} stdout={result.stdout!r} stderr={result.stderr!r}"
     )
     assert elapsed < 45, f"the OOM-kill should be bounded, not a hang, took {elapsed:.1f}s"
 
@@ -194,7 +231,7 @@ def bindable_worktree(tmp_path):
     probe = _run_cordon(worktree, "touch /work/.probe")
     if probe.returncode != 0 or not (worktree / ".probe").exists():
         shutil.rmtree(base, ignore_errors=True)
-        pytest.skip(
+        _unavailable(
             "cordon cannot write the bind-mounted worktree (missing precondition, "
             f"uid mapping, or unshared path): {probe.stderr.strip()!r} — the escape "
             "tests would be vacuous here, so they are skipped rather than passed"
